@@ -4,6 +4,8 @@ A small standalone Windows translator for song lyrics. Paste lyrics, choose the 
 
 ## Run
 
+Download `LyricsTranslator.exe` from the [latest release](../../releases/latest).
+
 Double-click `LyricsTranslator.exe` (or `PLAY.cmd` in the distributed folder).
 
 ## Text size
