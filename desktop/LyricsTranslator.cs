@@ -84,10 +84,18 @@ namespace LyricsTranslator
         internal static HttpClient Client { get { return Http; } }
     }
 
-    internal sealed class MainForm : Form
+    internal sealed class MainForm : Form, IMessageFilter
     {
+        private const int MinFontSize = 9;
+        private const int MaxFontSize = 28;
+        private const int DefaultFontSize = 12;
+        private const int WmMouseWheel = 0x020A;
+
         private readonly ComboBox sourceBox;
         private readonly ComboBox targetBox;
+        private readonly ComboBox fontSizeBox;
+        private readonly Button decreaseFontButton;
+        private readonly Button increaseFontButton;
         private readonly TextBox lyricsBox;
         private readonly DataGridView grid;
         private readonly Button translateButton;
@@ -95,6 +103,12 @@ namespace LyricsTranslator
         private readonly Label status;
         private readonly Dictionary<string, string> cache;
         private readonly string cachePath;
+        private readonly string fontSizePath;
+        private Font activeTextFont;
+        private Font activeHeaderFont;
+        private int currentFontSize;
+        private int wheelRemainder;
+        private bool updatingFontUi;
         private bool running;
 
         public MainForm()
@@ -105,15 +119,19 @@ namespace LyricsTranslator
             MinimumSize = new Size(700, 500);
             StartPosition = FormStartPosition.CenterScreen;
 
-            cachePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "LyricsTranslator", "cache.json");
+            string appDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "LyricsTranslator");
+            cachePath = Path.Combine(appDir, "cache.json");
+            fontSizePath = Path.Combine(appDir, "font-size.txt");
             cache = LoadCache();
+            currentFontSize = LoadFontSize();
 
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
             layout.ColumnCount = 1;
             layout.RowCount = 4;
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 160));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
@@ -121,7 +139,9 @@ namespace LyricsTranslator
 
             FlowLayoutPanel tools = new FlowLayoutPanel();
             tools.Dock = DockStyle.Fill;
-            tools.WrapContents = false;
+            tools.AutoSize = true;
+            tools.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tools.WrapContents = true;
             tools.Padding = new Padding(8, 7, 8, 4);
             tools.Controls.Add(new Label { Text = "Lyrics language", AutoSize = true, Margin = new Padding(3, 7, 3, 3) });
             sourceBox = new ComboBox();
@@ -144,6 +164,25 @@ namespace LyricsTranslator
             clearButton = new Button { Text = "Clear", Width = 80, Height = 26 };
             clearButton.Click += ClearClicked;
             tools.Controls.Add(clearButton);
+
+            tools.Controls.Add(new Label { Text = "Text size", AutoSize = true, Margin = new Padding(12, 7, 3, 3) });
+            decreaseFontButton = new Button { Text = "A-", Width = 34, Height = 26, Margin = new Padding(2, 3, 2, 3) };
+            decreaseFontButton.Click += delegate { SetFontSize(currentFontSize - 1, true); };
+            tools.Controls.Add(decreaseFontButton);
+
+            fontSizeBox = new ComboBox();
+            fontSizeBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            fontSizeBox.Width = 64;
+            fontSizeBox.Margin = new Padding(2, 4, 2, 3);
+            for (int size = MinFontSize; size <= MaxFontSize; size++)
+                fontSizeBox.Items.Add(size.ToString() + " pt");
+            fontSizeBox.SelectedIndexChanged += FontSizeBoxChanged;
+            tools.Controls.Add(fontSizeBox);
+
+            increaseFontButton = new Button { Text = "A+", Width = 34, Height = 26, Margin = new Padding(2, 3, 3, 3) };
+            increaseFontButton.Click += delegate { SetFontSize(currentFontSize + 1, true); };
+            tools.Controls.Add(increaseFontButton);
+
             layout.Controls.Add(tools, 0, 0);
 
             lyricsBox = new TextBox();
@@ -151,7 +190,6 @@ namespace LyricsTranslator
             lyricsBox.ScrollBars = ScrollBars.Vertical;
             lyricsBox.AcceptsReturn = true;
             lyricsBox.Dock = DockStyle.Fill;
-            lyricsBox.Font = new Font("Segoe UI", 10f);
             lyricsBox.Margin = new Padding(8, 2, 8, 8);
             layout.Controls.Add(lyricsBox, 0, 1);
 
@@ -162,6 +200,7 @@ namespace LyricsTranslator
             grid.AllowUserToDeleteRows = false;
             grid.RowHeadersVisible = false;
             grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
             grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             grid.MultiSelect = false;
             grid.Columns.Add("source", "Original");
@@ -169,6 +208,7 @@ namespace LyricsTranslator
             grid.Columns[0].FillWeight = 50;
             grid.Columns[1].FillWeight = 50;
             grid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            grid.DefaultCellStyle.Padding = new Padding(4, 3, 4, 3);
             grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
             grid.Margin = new Padding(8, 0, 8, 8);
             layout.Controls.Add(grid, 0, 2);
@@ -179,6 +219,159 @@ namespace LyricsTranslator
             status.Padding = new Padding(10, 0, 10, 0);
             status.Text = "Paste lyrics, choose languages, then Translate.";
             layout.Controls.Add(status, 0, 3);
+
+            SetFontSize(currentFontSize, false);
+            Application.AddMessageFilter(this);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Application.RemoveMessageFilter(this);
+            }
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                if (activeTextFont != null)
+                {
+                    activeTextFont.Dispose();
+                    activeTextFont = null;
+                }
+                if (activeHeaderFont != null)
+                {
+                    activeHeaderFont.Dispose();
+                    activeHeaderFont = null;
+                }
+            }
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if ((keyData & Keys.Control) == Keys.Control && (keyData & Keys.Alt) == 0)
+            {
+                Keys keyCode = keyData & Keys.KeyCode;
+                if (keyCode == Keys.Oemplus || keyCode == Keys.Add)
+                {
+                    SetFontSize(currentFontSize + 1, true);
+                    return true;
+                }
+                if (keyCode == Keys.OemMinus || keyCode == Keys.Subtract)
+                {
+                    SetFontSize(currentFontSize - 1, true);
+                    return true;
+                }
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        public bool PreFilterMessage(ref Message m)
+        {
+            if (m.Msg == WmMouseWheel &&
+                Enabled &&
+                (Control.ModifierKeys & Keys.Control) == Keys.Control &&
+                (Control.ModifierKeys & Keys.Alt) == 0)
+            {
+                Control target = Control.FromChildHandle(m.HWnd);
+                if (target != null && target.FindForm() == this)
+                {
+                    int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                    if (delta != 0)
+                    {
+                        if ((wheelRemainder > 0 && delta < 0) || (wheelRemainder < 0 && delta > 0))
+                            wheelRemainder = 0;
+                        wheelRemainder += delta;
+                        int step = 0;
+                        while (wheelRemainder >= 120) { wheelRemainder -= 120; step++; }
+                        while (wheelRemainder <= -120) { wheelRemainder += 120; step--; }
+                        if (step != 0) SetFontSize(currentFontSize + step, true);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void FontSizeBoxChanged(object sender, EventArgs e)
+        {
+            if (updatingFontUi || fontSizeBox.SelectedIndex < 0) return;
+            SetFontSize(MinFontSize + fontSizeBox.SelectedIndex, true);
+        }
+
+        private void SetFontSize(int size, bool save)
+        {
+            int clamped = Math.Max(MinFontSize, Math.Min(MaxFontSize, size));
+            if (activeTextFont != null && clamped == currentFontSize) return;
+            currentFontSize = clamped;
+
+            Font newTextFont = new Font("Segoe UI", (float)clamped);
+            int headerSize = Math.Max(10, Math.Min(18, clamped));
+            Font newHeaderFont = new Font("Segoe UI", (float)headerSize);
+
+            Font oldTextFont = activeTextFont;
+            Font oldHeaderFont = activeHeaderFont;
+
+            lyricsBox.Font = newTextFont;
+            grid.Font = newTextFont;
+            grid.DefaultCellStyle.Font = newTextFont;
+            grid.ColumnHeadersDefaultCellStyle.Font = newHeaderFont;
+            grid.RowTemplate.Height = Math.Max(24, (int)Math.Ceiling(newTextFont.GetHeight()) + 10);
+            grid.AutoResizeColumnHeadersHeight();
+            grid.AutoResizeRows(DataGridViewAutoSizeRowsMode.AllCells);
+            grid.Invalidate();
+
+            activeTextFont = newTextFont;
+            activeHeaderFont = newHeaderFont;
+            if (oldTextFont != null) oldTextFont.Dispose();
+            if (oldHeaderFont != null) oldHeaderFont.Dispose();
+
+            updatingFontUi = true;
+            try
+            {
+                int index = clamped - MinFontSize;
+                if (index >= 0 && index < fontSizeBox.Items.Count && fontSizeBox.SelectedIndex != index)
+                    fontSizeBox.SelectedIndex = index;
+                decreaseFontButton.Enabled = clamped > MinFontSize;
+                increaseFontButton.Enabled = clamped < MaxFontSize;
+            }
+            finally
+            {
+                updatingFontUi = false;
+            }
+
+            if (save) SaveFontSize(clamped);
+        }
+
+        private int LoadFontSize()
+        {
+            try
+            {
+                if (!File.Exists(fontSizePath)) return DefaultFontSize;
+                string raw = File.ReadAllText(fontSizePath, Encoding.UTF8).Trim();
+                int parsed;
+                if (int.TryParse(raw, System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out parsed))
+                    return Math.Max(MinFontSize, Math.Min(MaxFontSize, parsed));
+            }
+            catch
+            {
+                // Ignore unreadable settings and use the default size.
+            }
+            return DefaultFontSize;
+        }
+
+        private void SaveFontSize(int size)
+        {
+            try
+            {
+                string directory = Path.GetDirectoryName(fontSizePath);
+                if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
+                File.WriteAllText(fontSizePath, size.ToString(System.Globalization.CultureInfo.InvariantCulture), Encoding.UTF8);
+            }
+            catch
+            {
+                // A read-only profile must not stop translation.
+            }
         }
 
         private Dictionary<string, string> LoadCache()

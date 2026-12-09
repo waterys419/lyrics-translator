@@ -6,6 +6,10 @@ A small standalone Windows translator for song lyrics. Paste lyrics, choose the 
 
 Double-click `LyricsTranslator.exe` (or `PLAY.cmd` in the distributed folder).
 
+## Text size
+
+Use the **A-** / **A+** buttons or the size dropdown in the toolbar (9-28 pt, default 12) to make the lyrics and translations bigger or smaller. Your choice is remembered in `font-size.txt` next to the app.
+
 ## Languages
 
 English, German, Spanish, French, Italian, Portuguese, Russian, Japanese, Korean, Chinese, Norwegian, Swedish, Dutch, Polish and Latin. Source can be Auto-detect or a manual choice; target defaults to English.
